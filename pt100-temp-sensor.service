@@ -1,0 +1,15 @@
+[Unit]
+Description=PT100 Modbus temperature collector
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+StateDirectory=pt100-temp-sensor
+WorkingDirectory=%S/pt100-temp-sensor
+ExecStart=%h/.local/bin/pt100-temp-sensor --hwmon
+Restart=on-failure
+RestartSec=10s
+KillSignal=SIGINT
+
+[Install]
+WantedBy=default.target

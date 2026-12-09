@@ -1,0 +1,21 @@
+# Python environment and build outputs
+/.venv/
+__pycache__/
+*.pyc
+/build/
+/dist/
+/pt100-temp-sensor.spec
+
+# Kernel module build outputs
+/hwmon/.*.cmd
+/hwmon/.tmp_versions/
+/hwmon/*.o
+/hwmon/*.ko
+/hwmon/*.mod
+/hwmon/*.mod.c
+/hwmon/Module.symvers
+/hwmon/modules.order
+
+# Default acquisition logs
+/temperature_*.csv
+/temperature_*.json
