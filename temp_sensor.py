@@ -1,6 +1,16 @@
+import csv
+import json
 import logging
-import minimalmodbus
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import time
 from typing import Optional
+
+import minimalmodbus
+
+SAMPLE_FIELDS = ('timestamp', 'temperature_c')
 
 
 class DeviceAccessException(Exception):
@@ -179,17 +189,181 @@ def run_diagnostics(sensor: Modbus_Temp_Sensor) -> None:
 		counter += 1
 
 
-def main() -> None:
-	import argparse
-	import csv
-	import json
-	from contextlib import nullcontext
-	from datetime import datetime
-	from math import inf, isfinite
-	from pathlib import Path
+def parse_sample(row: dict) -> tuple[float, dict]:
+	if not isinstance(row, dict) or set(row) != set(SAMPLE_FIELDS) or not isinstance(row['timestamp'], str):
+		raise ValueError('unexpected temperature record')
+	timestamp = datetime.fromisoformat(row['timestamp'])
+	if timestamp.tzinfo is None:
+		raise ValueError('record timestamp has no time zone')
+	return timestamp.timestamp(), {'timestamp': row['timestamp'], 'temperature_c': float(row['temperature_c'])}
+
+
+class RetainedSamples:
+
+	def __init__(self, output: Path, output_format: str, retention: float):
+		self.output = output
+		self.output_format = output_format
+		self.retention = retention
+		self.samples = []
+		try:
+			file = output.open(encoding='utf-8', newline='')
+		except FileNotFoundError:
+			return
+		with file:
+			try:
+				if output_format == 'csv':
+					rows = csv.DictReader(file)
+					if tuple(rows.fieldnames or ()) != SAMPLE_FIELDS:
+						raise ValueError('unexpected CSV header')
+				else:
+					rows = json.load(file)
+					if not isinstance(rows, list):
+						raise ValueError('expected a JSON array')
+				self.samples = [parse_sample(row) for row in rows]
+			except (ValueError, TypeError, csv.Error) as error:
+				raise OSError(f'Cannot resume {output}: {error}') from error
+
+	def update(self, sample: Optional[dict] = None) -> None:
+		now = time()
+		samples = [entry for entry in self.samples if entry[0] + self.retention > now]
+		if sample is not None:
+			entry = parse_sample(sample)
+			if entry[0] + self.retention > now:
+				samples.append(entry)
+		if samples == self.samples and self.output.exists():
+			return
+
+		# shortcut: rewrites the retained window atomically, revisit if high-rate recording makes writes expensive.
+		with NamedTemporaryFile(mode='w', dir=self.output.parent, encoding='utf-8', newline='', delete=False) as file:
+			temporary = Path(file.name)
+			try:
+				if self.output_format == 'csv':
+					writer = csv.DictWriter(file, fieldnames=SAMPLE_FIELDS)
+					writer.writeheader()
+					writer.writerows(row for _, row in samples)
+				else:
+					json.dump([row for _, row in samples], file, indent=2)
+					file.write('\n')
+				file.close()
+				temporary.replace(self.output)
+			finally:
+				temporary.unlink(missing_ok=True)
+		self.samples = samples
+
+	def seconds_until_expiry(self) -> float:
+		if not self.samples:
+			return float('inf')
+		return max(0, min(timestamp for timestamp, _ in self.samples) + self.retention - time())
+
+
+class SqliteSamples:
+
+	def __init__(self, database: sqlite3.Connection, retention: float):
+		self.database = database
+		self.retention = retention
+		database.execute('PRAGMA journal_mode = WAL')
+		database.execute('''
+			CREATE TABLE IF NOT EXISTS temperature_samples (
+				recorded_at REAL NOT NULL,
+				timestamp TEXT NOT NULL,
+				temperature_c REAL NOT NULL
+			)
+		''')
+		database.execute('CREATE INDEX IF NOT EXISTS temperature_samples_recorded_at ON temperature_samples (recorded_at)')
+
+	def update(self, sample: Optional[dict] = None) -> None:
+		cutoff = time() - self.retention
+		with self.database:
+			self.database.execute('DELETE FROM temperature_samples WHERE recorded_at <= ?', (cutoff, ))
+			if sample is not None:
+				recorded_at, row = parse_sample(sample)
+				if recorded_at > cutoff:
+					self.database.execute(
+						'INSERT INTO temperature_samples (recorded_at, timestamp, temperature_c) VALUES (?, ?, ?)',
+						(recorded_at, row['timestamp'], row['temperature_c']),
+					)
+
+	def seconds_until_expiry(self) -> float:
+		oldest, = self.database.execute('SELECT MIN(recorded_at) FROM temperature_samples').fetchone()
+		return float('inf') if oldest is None else max(0, oldest + self.retention - time())
+
+
+def run_recording(
+	sensor: Modbus_Temp_Sensor,
+	output: Path,
+	*,
+	output_format: str,
+	retention: float,
+	record_interval: float,
+	publish_hwmon: bool,
+	hwmon_interval: float,
+) -> None:
+	from contextlib import ExitStack, closing, nullcontext
+	from fcntl import LOCK_EX, LOCK_NB, flock
+	from math import inf
 	from time import monotonic, sleep
 
-	def interval_seconds(value: str) -> float:
+	output = output.resolve()
+	# r+b opens the existing device without creating or truncating a file.
+	hwmon_device = open('/dev/pt100', 'r+b', buffering=0) if publish_hwmon else nullcontext()
+	with hwmon_device as hwmon, output.with_name(f'{output.name}.lock').open('a') as lock, ExitStack() as stack:
+		try:
+			flock(lock, LOCK_EX | LOCK_NB)
+		except BlockingIOError as error:
+			raise OSError(f'Another recorder is already using {output}') from error
+		if output_format == 'sqlite':
+			database = stack.enter_context(closing(sqlite3.connect(output)))
+			retained = SqliteSamples(database, retention)
+		else:
+			retained = RetainedSamples(output, output_format, retention)
+		retained.update()
+		print(f'Recording to {output.absolute()} every {record_interval:g} s. Press Ctrl+C to stop.', flush=True)
+		next_record = monotonic()
+		next_hwmon = inf
+		next_expiry = next_record + retained.seconds_until_expiry()
+		if hwmon is not None:
+			print(f'Updating /dev/pt100 every {hwmon_interval:g} s.', flush=True)
+			next_hwmon = next_record
+
+		while True:
+			delay = min(next_record, next_hwmon, next_expiry) - monotonic()
+			if delay > 0:
+				sleep(delay)
+			start = monotonic()
+			if start >= next_expiry:
+				retained.update()
+				next_expiry = monotonic() + retained.seconds_until_expiry()
+			record_due = start >= next_record
+			hwmon_due = hwmon is not None and start >= next_hwmon
+			if record_due:
+				next_record = max(next_record + record_interval, start)
+			if hwmon_due:
+				next_hwmon = max(next_hwmon + hwmon_interval, start)
+			if not (record_due or hwmon_due):
+				continue
+
+			try:
+				temperature = sensor.temp()
+			except (minimalmodbus.ModbusException, OSError) as error:
+				logging.warning(f'Temperature read failed: {error}')
+				if hwmon_due:
+					hwmon.write(b'offline\n')
+			else:
+				if record_due:
+					timestamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+					sample = {'timestamp': timestamp, 'temperature_c': temperature}
+					retained.update(sample)
+					next_expiry = monotonic() + retained.seconds_until_expiry()
+					print(f'{timestamp}  {temperature:.1f} °C', flush=True)
+				if hwmon_due:
+					hwmon.write(f'{round(temperature * 1000)}\n'.encode('ascii'))
+
+
+def main() -> None:
+	import argparse
+	from math import isfinite
+
+	def parse_duration(value: str) -> float:
 		units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
 		suffix = value[-1:].lower()
 		try:
@@ -203,12 +377,14 @@ def main() -> None:
 	parser = argparse.ArgumentParser(description='Record ambient temperature or run Modbus sensor diagnostics')
 	parser.add_argument('--port', default='/dev/serial/by-id/usb-FTDI_USB-RS485_Cable_FT404YFC-if00-port0', help='Serial port for the sensor')
 	parser.add_argument('--slave-address', type=int, default=1, help='Modbus slave address (default: 1)')
-	parser.add_argument('--test', action='store_true', help='Print sensor diagnostics and continuously read temperatures without recording')
-	parser.add_argument('--record-interval', '--interval', type=interval_seconds, default='1m', help='File recording interval, with optional s/m/h/d suffix (default: %(default)s)')
-	parser.add_argument('--format', choices=('csv', 'json'), default='csv', help='Output format (default: csv)')
-	parser.add_argument('--output', type=Path, help='Output file (default: temperature_<timestamp>.<format>)')
+	recording_mode = parser.add_mutually_exclusive_group()
+	recording_mode.add_argument('--test', action='store_true', help='Print sensor diagnostics and continuously read temperatures without recording')
+	recording_mode.add_argument('--retention', type=parse_duration, default='30d', help='Keep samples for this long, with optional s/m/h/d suffix (default: %(default)s)')
+	parser.add_argument('--record-interval', '--interval', type=parse_duration, default='1m', help='File recording interval, with optional s/m/h/d suffix (default: %(default)s)')
+	parser.add_argument('--format', choices=('csv', 'json', 'sqlite'), default='csv', help='Output format (default: csv)')
+	parser.add_argument('--output', type=Path, help='Output file (default: temperature.<format>)')
 	parser.add_argument('--hwmon', action='store_true', help='Publish the latest temperature to Linux hwmon via /dev/pt100')
-	parser.add_argument('--hwmon-interval', type=interval_seconds, default='1s', help='Update interval when --hwmon is enabled (default: %(default)s)')
+	parser.add_argument('--hwmon-interval', type=parse_duration, default='1s', help='Update interval when --hwmon is enabled (default: %(default)s)')
 	args = parser.parse_args()
 	if args.test and args.hwmon:
 		parser.error('--hwmon cannot be used with --test')
@@ -220,67 +396,20 @@ def main() -> None:
 				run_diagnostics(sensor)
 				return
 
-			output = args.output or Path(f'temperature_{datetime.now():%Y%m%d_%H%M%S_%f}.{args.format}')
-			# r+b opens the existing device without creating or truncating a file.
-			hwmon_device = open('/dev/pt100', 'r+b', buffering=0) if args.hwmon else nullcontext()
-			with hwmon_device as hwmon, output.open('x', encoding='utf-8', newline='') as file:
-				writer = None
-				if args.format == 'csv':
-					writer = csv.DictWriter(file, fieldnames=('timestamp', 'temperature_c'))
-					writer.writeheader()
-				else:
-					file.write('[')
-				file.flush()
-				separator = '\n'
-				try:
-					print(f'Recording to {output.absolute()} every {args.record_interval:g} s. Press Ctrl+C to stop.', flush=True)
-					next_record = monotonic()
-					next_hwmon = inf
-					if hwmon is not None:
-						print(f'Updating /dev/pt100 every {args.hwmon_interval:g} s.', flush=True)
-						next_hwmon = next_record
-
-					while True:
-						delay = min(next_record, next_hwmon) - monotonic()
-						if delay > 0:
-							sleep(delay)
-						start = monotonic()
-						record_due = start >= next_record
-						hwmon_due = hwmon is not None and start >= next_hwmon
-						if record_due:
-							next_record = max(next_record + args.record_interval, start)
-						if hwmon_due:
-							next_hwmon = max(next_hwmon + args.hwmon_interval, start)
-						if not (record_due or hwmon_due):
-							continue
-
-						try:
-							temperature = sensor.temp()
-						except (minimalmodbus.ModbusException, OSError) as error:
-							logging.warning(f'Temperature read failed: {error}')
-							if hwmon_due:
-								hwmon.write(b'offline\n')
-						else:
-							if record_due:
-								timestamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
-								sample = {'timestamp': timestamp, 'temperature_c': temperature}
-								if writer is None:
-									file.write(f'{separator}  {json.dumps(sample)}')
-									separator = ',\n'
-								else:
-									writer.writerow(sample)
-								file.flush()
-								print(f'{timestamp}  {temperature:.1f} °C', flush=True)
-							if hwmon_due:
-								hwmon.write(f'{round(temperature * 1000)}\n'.encode('ascii'))
-				finally:
-					if writer is None:
-						file.write('\n]\n')
+			run_recording(
+				sensor,
+				args.output or Path(f'temperature.{args.format}'),
+				output_format=args.format,
+				retention=args.retention,
+				record_interval=args.record_interval,
+				publish_hwmon=args.hwmon,
+				hwmon_interval=args.hwmon_interval,
+			)
 		finally:
 			sensor.close()
 	except KeyboardInterrupt:
 		print('\nDiagnostics stopped.' if args.test else '\nRecording stopped.')
-	except (DeviceAccessException, OSError) as error:
+	except (DeviceAccessException, OSError, sqlite3.Error) as error:
 		parser.exit(1, f'{error}\n')
 
 

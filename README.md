@@ -13,13 +13,22 @@
 ```bash
 poetry run python temp_sensor.py --port /dev/ttyUSB0 --record-interval 5s
 poetry run python temp_sensor.py --port /dev/ttyUSB0 --record-interval 1m --format json --output temperature.json
+poetry run python temp_sensor.py --port /dev/ttyUSB0 --format sqlite
 ```
 
 文件默认每分钟记录一次。`--record-interval`（也可写成 `--interval`）接受秒数及 `s`（秒）、`m`（分钟）、`h`（小时）和 `d`（天）后缀。
 
-手动运行时，默认在当前目录创建 `temperature_<时间戳>.csv`。可以用 `--format json` 切换格式，用 `--output` 指定尚不存在的目标文件。启动日志会显示输出文件的绝对路径。
+手动运行时，默认在当前目录创建 `temperature.csv`。`--format json` 和 `--format sqlite` 分别写入 `temperature.json` 和 `temperature.sqlite`。可用 `--output` 指定文件路径，启动日志会显示绝对路径。
 
-每条记录包含带时区偏移的本地时间 `timestamp` 和摄氏温度 `temperature_c`。按 `Ctrl+C` 结束采集，JSON 模式会在退出时写入数组结束符。
+程序默认保留最近 30 天的数据，在启动时和运行期间自动清理当前输出文件中的到期记录。重启时会继续使用已有的同格式输出文件。可以用 `--retention 7d` 改为保留 7 天，时长单位与 `--record-interval` 相同。
+
+每条记录包含带时区偏移的本地时间 `timestamp` 和摄氏温度 `temperature_c`。
+
+SQLite 将数据保存在 `temperature_samples` 表。新增和清理分别插入和删除对应的行，可以复用已删除记录占用的空间。用 SQLite 命令行查看最近 10 条记录：
+
+```bash
+sqlite3 -readonly temperature.sqlite 'SELECT timestamp, temperature_c FROM temperature_samples ORDER BY recorded_at DESC LIMIT 10;'
+```
 
 ## 编译和安装
 
@@ -57,7 +66,7 @@ Ubuntu / Kubuntu 上，编译内核模块需要 `build-essential` 和 `linux-hea
    journalctl --user -u pt100-temp-sensor.service -f
    ```
 
-   手动采集前先运行 `systemctl --user stop pt100-temp-sensor.service`。更换串口需为服务的 `ExecStart` 加入对应的 `--port` 参数。运行中拔插适配器后，可用 `systemctl --user restart pt100-temp-sensor.service` 重新打开串口。
+   手动采集前先运行 `systemctl --user stop pt100-temp-sensor.service`。可在服务的 `ExecStart` 中用 `--port` 更换串口、用 `--retention` 调整保留时长，或用 `--format sqlite` 切换为 SQLite。运行中拔插适配器后，可用 `systemctl --user restart pt100-temp-sensor.service` 重新打开串口。
 
 3. 采集产生首条读数后，运行 `sensors 'pt100-*'`。在 Thermal Monitor 的 **Sensors → Add Sensor → Hardware Sensors** 中，选择 `pt100-virtual-0: Temperature 1`。如果模块是在 KDE 传感器服务启动后加载的，先运行 `systemctl --user restart plasma-ksystemstats.service`，关闭整个小组件设置窗口后再打开。
 
