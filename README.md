@@ -37,10 +37,18 @@ sqlite3 -readonly temperature.sqlite 'SELECT timestamp, temperature_c FROM tempe
 ```bash
 ./build.sh
 ./install.sh
-~/.local/bin/pt100-temp-sensor --port /dev/ttyUSB0
 ```
 
-`build.sh` 使用 `poetry.lock` 安装依赖并生成单文件程序 `dist/pt100-temp-sensor`，首次下载依赖需要联网。`install.sh` 把该程序安装到 `~/.local/bin/pt100-temp-sensor`，无需管理员授权。
+`build.sh` 使用 `poetry.lock` 安装依赖并生成单文件程序 `dist/pt100-temp-sensor`，首次下载依赖需要联网。`install.sh` 把程序安装到 `~/.local/bin/pt100-temp-sensor`，并启用、启动 [systemd 用户服务](pt100-temp-sensor.service)，无需管理员授权。
+
+新安装的服务默认只记录温度，CSV 保存在 `~/.local/state/pt100-temp-sensor/`。设置了 `XDG_STATE_HOME` 时，改用该目录下的 `pt100-temp-sensor/`。重新安装时会保留已有的用户服务文件和自定义 `ExecStart`。
+
+```bash
+systemctl --user status pt100-temp-sensor.service
+journalctl --user -u pt100-temp-sensor.service -f
+```
+
+手动采集前先运行 `systemctl --user stop pt100-temp-sensor.service`。可在服务的 `ExecStart` 中用 `--port` 更换串口、用 `--retention` 调整保留时长，或用 `--format sqlite` 切换为 SQLite。
 
 ## 将实时温度发布到 Linux hwmon
 
@@ -51,7 +59,9 @@ Ubuntu / Kubuntu 上，编译内核模块需要 `build-essential` 和 `linux-hea
 ./install.sh --hwmon
 ```
 
-带 `--hwmon` 的构建会额外生成 `hwmon/pt100_hwmon.ko`。安装通过 `pkexec` 请求一次管理员授权，安装内核模块和 udev 规则并配置开机加载模块。`install.sh --hwmon` 也会安装并启动 [systemd 用户服务](pt100-temp-sensor.service)，之后随用户登录自动启动。
+带 `--hwmon` 的构建会额外生成 `hwmon/pt100_hwmon.ko`。安装通过 `pkexec` 请求一次管理员授权，安装内核模块和 udev 规则并配置开机加载模块。
+
+`install.sh --hwmon` 通过用户服务的 `pt100-temp-sensor.service.d/hwmon.conf` 启用 hwmon。之后运行普通安装也会保留该配置。手动运行采集程序时，可直接传入 `--hwmon`。
 
 启用 `--hwmon` 后，程序默认每秒向 `/dev/pt100` 写入一次毫摄氏度，文件仍默认每分钟记录一次。`--hwmon-interval` 单独控制设备更新间隔，使用和 `--record-interval` 相同的单位。两项同时到期时共用一次 Modbus 读取。C 内核模块注册只读的 `temp1_input`，`sensors` 和 KDE 的 Thermal Monitor 都可以读取。
 
@@ -59,16 +69,7 @@ Ubuntu / Kubuntu 上，编译内核模块需要 `build-essential` 和 `linux-hea
 
    更换内核后需要重新运行 `./build.sh --hwmon` 和 `./install.sh --hwmon`。已加载的旧模块会继续运行到卸载或重启。启用 Secure Boot 的系统可能要求给模块签名。
 
-2. 用户服务使用脚本的默认 FTDI 串口，CSV 保存在 `~/.local/state/pt100-temp-sensor/`。如果用户会话设置了 `XDG_STATE_HOME`，则写入 `$XDG_STATE_HOME/pt100-temp-sensor/`。可以用以下命令查看状态和日志：
-
-   ```bash
-   systemctl --user status pt100-temp-sensor.service
-   journalctl --user -u pt100-temp-sensor.service -f
-   ```
-
-   手动采集前先运行 `systemctl --user stop pt100-temp-sensor.service`。可在服务的 `ExecStart` 中用 `--port` 更换串口、用 `--retention` 调整保留时长，或用 `--format sqlite` 切换为 SQLite。运行中拔插适配器后，可用 `systemctl --user restart pt100-temp-sensor.service` 重新打开串口。
-
-3. 采集产生首条读数后，运行 `sensors 'pt100-*'`。在 Thermal Monitor 的 **Sensors → Add Sensor → Hardware Sensors** 中，选择 `pt100-virtual-0: Temperature 1`。如果模块是在 KDE 传感器服务启动后加载的，先运行 `systemctl --user restart plasma-ksystemstats.service`，关闭整个小组件设置窗口后再打开。
+2. 采集产生首条读数后，运行 `sensors 'pt100-*'`。在 Thermal Monitor 的 **Sensors → Add Sensor → Hardware Sensors** 中，选择 `pt100-virtual-0: Temperature 1`。如果模块是在 KDE 传感器服务启动后加载的，先运行 `systemctl --user restart plasma-ksystemstats.service`，关闭整个小组件设置窗口后再打开。
 
 模块同时接受一个采集进程。首次采样前、串口读取失败后或采集进程退出后，`hwmon` 会返回无数据。结束采集后可运行 `pkexec rmmod pt100_hwmon` 卸载模块。
 

@@ -362,6 +362,7 @@ def run_recording(
 def main() -> None:
 	import argparse
 	from math import isfinite
+	from os import environ
 
 	def parse_duration(value: str) -> float:
 		units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
@@ -402,7 +403,7 @@ def main() -> None:
 				output_format=args.format,
 				retention=args.retention,
 				record_interval=args.record_interval,
-				publish_hwmon=args.hwmon,
+				publish_hwmon=args.hwmon or environ.get('PT100_TEMP_SENSOR_HWMON') == '1',
 				hwmon_interval=args.hwmon_interval,
 			)
 		finally:
