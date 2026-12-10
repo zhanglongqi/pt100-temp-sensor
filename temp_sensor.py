@@ -301,6 +301,7 @@ def run_recording(
 	from contextlib import ExitStack, closing, nullcontext
 	from fcntl import LOCK_EX, LOCK_NB, flock
 	from math import inf
+	from termios import error as TermiosError
 	from time import monotonic, sleep
 
 	output = output.resolve()
@@ -344,8 +345,11 @@ def run_recording(
 
 			try:
 				temperature = sensor.temp()
-			except (minimalmodbus.ModbusException, OSError) as error:
+			except (minimalmodbus.ModbusException, OSError, TermiosError) as error:
 				logging.warning(f'Temperature read failed: {error}')
+				# After USB removal an open descriptor can still refer to the old device.
+				# MinimalModbus opens the configured path again on the next read.
+				sensor.close()
 				if hwmon_due:
 					hwmon.write(b'offline\n')
 			else:
